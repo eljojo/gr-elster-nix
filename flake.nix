@@ -114,8 +114,16 @@
             exec ${python}/bin/python3 ${gr-elster}/bin/elster-decode "$@"
           '';
 
+          # Feeds one meter into Home Assistant: the register over MQTT, the
+          # hourly readings as an external statistic. Replaces the hourly
+          # re-decode, which crashed on one bad packet and kept a full copy of
+          # its output every hour.
+          elster-feed = pkgs.writeShellScriptBin "elster-feed" ''
+            exec ${python.withPackages (ps: [ ps.paho-mqtt ps.websocket-client ])}/bin/python3 ${./elster_feed.py} "$@"
+          '';
+
         in {
-          inherit gr-elster elster-rx elster-decode elster-nogui-py;
+          inherit gr-elster elster-rx elster-decode elster-feed elster-nogui-py;
           default = gr-elster;
         };
 
@@ -222,7 +230,52 @@
               example = "elster";
               description = "RTL-SDR serial number to use (set with rtl_eeprom -s). Empty = use first available.";
             };
-};
+
+            feed = {
+              enable = lib.mkEnableOption "feeding one meter's readings into Home Assistant";
+
+              meter = lib.mkOption {
+                type = lib.types.int;
+                example = 123456;
+                description = "LAN ID printed on the meter's label (the digits after 055-), in decimal.";
+              };
+
+              mqtt = {
+                host = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  description = "MQTT broker for the register sensor (with Home Assistant discovery). Null skips MQTT.";
+                };
+                port = lib.mkOption {
+                  type = lib.types.port;
+                  default = 1883;
+                };
+                user = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                };
+                passwordFile = lib.mkOption {
+                  type = lib.types.nullOr lib.types.path;
+                  default = null;
+                  description = "Read through systemd LoadCredential, so it can stay root-only.";
+                };
+              };
+
+              homeAssistant = {
+                url = lib.mkOption {
+                  type = lib.types.nullOr lib.types.str;
+                  default = null;
+                  example = "ws://homeassistant.local:8123/api/websocket";
+                  description = "Websocket API for importing hourly statistics. Null skips the import.";
+                };
+                tokenFile = lib.mkOption {
+                  type = lib.types.nullOr lib.types.path;
+                  default = null;
+                  description = "Long-lived access token. Read through systemd LoadCredential, so it can stay root-only.";
+                };
+              };
+            };
+          };
 
           config = lib.mkIf cfg.enable {
             # Create user/group
@@ -295,33 +348,44 @@
               };
             };
 
-            # Timer-based decode service (runs hourly)
-            systemd.services.elster-decode = {
-              description = "Decode Elster pcap files";
-              after = [ "elster.service" ];
-
-              environment = {
-                PYTHONPATH = "${pkgs.python3.pkgs.pygraphviz}/lib/${pkgs.python3.libPrefix}/site-packages";
-              };
+            # Follows the pcaps elster-rx writes; on start it replays all of
+            # them, so the meter's history is imported again (imports overwrite
+            # by hour, so that is harmless).
+            systemd.services.elster-feed = lib.mkIf cfg.feed.enable {
+              description = "Feed Elster meter ${toString cfg.feed.meter} into Home Assistant";
+              after = [ "elster.service" "network-online.target" ];
+              wants = [ "network-online.target" ];
+              wantedBy = [ "multi-user.target" ];
 
               serviceConfig = {
-                Type = "oneshot";
+                Type = "simple";
                 User = cfg.user;
                 Group = cfg.group;
-                WorkingDirectory = cfg.dataDir;
-                ExecStart = "${pkgs.writeShellScript "elster-decode-all" ''
-                  cd ${cfg.dataDir}
-                  ${packages.elster-decode}/bin/elster-decode *.pcap > decoded-$(date +%Y%m%d-%H%M%S).txt 2>&1 || true
-                ''}";
-              };
-            };
+                ExecStart = lib.escapeShellArgs ([
+                  "${packages.elster-feed}/bin/elster-feed"
+                  "--data-dir" cfg.dataDir
+                  "--meter" (toString cfg.feed.meter)
+                ] ++ lib.optionals (cfg.feed.mqtt.host != null) ([
+                  "--mqtt-host" cfg.feed.mqtt.host
+                  "--mqtt-port" (toString cfg.feed.mqtt.port)
+                ] ++ lib.optionals (cfg.feed.mqtt.user != null) [
+                  "--mqtt-user" cfg.feed.mqtt.user
+                  "--mqtt-password-file" "%d/mqtt-password"
+                ]) ++ lib.optionals (cfg.feed.homeAssistant.url != null) [
+                  "--ha-url" cfg.feed.homeAssistant.url
+                  "--ha-token-file" "%d/ha-token"
+                ]);
+                LoadCredential =
+                  lib.optional (cfg.feed.mqtt.passwordFile != null) "mqtt-password:${cfg.feed.mqtt.passwordFile}"
+                  ++ lib.optional (cfg.feed.homeAssistant.tokenFile != null) "ha-token:${cfg.feed.homeAssistant.tokenFile}";
+                Restart = "always";
+                RestartSec = 30;
 
-            systemd.timers.elster-decode = {
-              description = "Hourly Elster packet decode";
-              wantedBy = [ "timers.target" ];
-              timerConfig = {
-                OnCalendar = "hourly";
-                Persistent = true;
+                NoNewPrivileges = true;
+                ProtectSystem = "strict";
+                ProtectHome = true;
+                ReadOnlyPaths = [ cfg.dataDir ];
+                PrivateTmp = true;
               };
             };
           };
@@ -332,6 +396,7 @@
         gr-elster = (mkPackages prev.system).gr-elster;
         elster-rx = (mkPackages prev.system).elster-rx;
         elster-decode = (mkPackages prev.system).elster-decode;
+        elster-feed = (mkPackages prev.system).elster-feed;
       };
     };
 }

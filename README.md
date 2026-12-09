@@ -68,7 +68,7 @@ The module sets up:
 - A dedicated `elster` user and group
 - udev rules for RTL-SDR USB access
 - A systemd service that runs the receiver continuously (auto-restarts on failure)
-- An hourly timer that decodes captured packets to text files
+- Optionally (`services.elster.feed`), `elster-feed`: follows the captures and feeds one meter into Home Assistant (below)
 - Systemd hardening (read-only filesystem, no new privileges, private /tmp)
 
 ### Service commands
@@ -77,8 +77,34 @@ The module sets up:
 sudo systemctl status elster          # check receiver status
 sudo journalctl -u elster -f          # watch live output
 ls /var/lib/elster/*.pcap             # list captures
-sudo systemctl start elster-decode    # decode now (also runs hourly)
-cat /var/lib/elster/decoded-*.txt     # read decoded output
+elster-decode /var/lib/elster/*.pcap  # decode by hand
+```
+
+## Feeding a meter into Home Assistant
+
+`elster-feed` replays every capture, then follows the newest one as `elster-rx` writes it. For the meter you name it:
+
+- publishes the cumulative register (kWh) over MQTT with Home Assistant discovery, as a `total_increasing` energy sensor;
+- imports the hourly readings as the external statistic `elster:meter_<LAN ID>` through Home Assistant's `recorder/import_statistics` websocket command, so each hour lands where it was used. Readings reach the air 0.5–11.5 h after the hour (median 3.5 h), so a sensor alone would bunch them up.
+
+The LAN ID is on the meter's label (`LAN ID: 055-0000123456` → `123456`).
+
+```nix
+services.elster.feed = {
+  enable = true;
+  meter = 123456;
+  mqtt = { host = "homeassistant.local"; user = "mqtt-user"; passwordFile = "/run/agenix/mqtt-password"; };
+  homeAssistant = {
+    url = "ws://homeassistant.local:8123/api/websocket";
+    tokenFile = "/run/agenix/hass-token";  # a long-lived access token
+  };
+};
+```
+
+Try it against captures without connecting to anything:
+
+```bash
+nix run .#elster-feed -- --data-dir /var/lib/elster --meter 123456 --once --dry-run
 ```
 
 ## Multiple RTL-SDR dongles
