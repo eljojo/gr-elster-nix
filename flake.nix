@@ -14,10 +14,12 @@
       # Helper to generate per-system outputs
       forAllSystems = nixpkgs.lib.genAttrs supportedSystems;
 
-      # Package builder for each system
-      mkPackages = system:
+      # Package builder for each system. The NixOS module and the overlay pass the
+      # host's own pkgs, so its overlays (e.g. a test skip on a dependency) apply and
+      # gnuradio is built once, not again from a second, unpatched nixpkgs.
+      mkPackages = system: mkPackagesFor (import nixpkgs { inherit system; });
+      mkPackagesFor = pkgs:
         let
-          pkgs = import nixpkgs { inherit system; };
           python = pkgs.python3;
 
           # Core gr-elster library
@@ -189,7 +191,7 @@
       nixosModules.default = { config, lib, pkgs, ... }:
         let
           cfg = config.services.elster;
-          packages = mkPackages pkgs.system;
+          packages = mkPackagesFor pkgs;
         in {
           options.services.elster = {
             enable = lib.mkEnableOption "Elster smart meter receiver";
@@ -393,10 +395,10 @@
 
       # Overlay for use in other flakes
       overlays.default = final: prev: {
-        gr-elster = (mkPackages prev.system).gr-elster;
-        elster-rx = (mkPackages prev.system).elster-rx;
-        elster-decode = (mkPackages prev.system).elster-decode;
-        elster-feed = (mkPackages prev.system).elster-feed;
+        gr-elster = (mkPackagesFor final).gr-elster;
+        elster-rx = (mkPackagesFor final).elster-rx;
+        elster-decode = (mkPackagesFor final).elster-decode;
+        elster-feed = (mkPackagesFor final).elster-feed;
       };
     };
 }
