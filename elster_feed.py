@@ -198,21 +198,57 @@ class HomeAssistant:
             if not reply.get("success"):
                 raise RuntimeError(f"import_statistics failed: {reply}")
 
+    def _sums(self, start, end, period):
+        self.next_id += 1
+        iso = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat()
+        self.ws.send(json.dumps({
+            "id": self.next_id,
+            "type": "recorder/statistics_during_period",
+            "start_time": iso(start),
+            "end_time": iso(end),
+            "statistic_ids": [self.metadata["statistic_id"]],
+            "period": period,
+            "types": ["sum"],
+        }))
+        reply = json.loads(self.ws.recv())
+        if not reply.get("success"):
+            raise RuntimeError(f"statistics_during_period failed: {reply}")
+        return reply["result"].get(self.metadata["statistic_id"], [])
+
+    def sum_before(self, start):
+        """The sum Home Assistant holds for the last hour before `start`, or 0.
+
+        The captures on disk are pruned, so the feed no longer sees every hour
+        since the first one: its running sum has to continue from what was
+        imported before, or the first hour it does see would restart at 0 and
+        the energy dashboard would read the drop as negative use.
+        """
+        rows = [r for r in self._sums(start - 32 * 86400, start, "hour") if r["end"] <= start * 1000]
+        if not rows:
+            # Nothing in the last month: the latest earlier month's row ends
+            # with the sum of its last hour.
+            rows = [r for r in self._sums(946684800, start, "month") if r["end"] <= start * 1000]
+        return rows[-1]["sum"] if rows else 0.0
+
 
 def read_secret(path):
     with open(path) as f:
         return f.read().strip()
 
 
-def statistic_rows(hours, already):
+def statistic_rows(hours, already, first=None, base=0.0):
     """Rows whose cumulative sum is new or changed since the last import.
 
     The sum runs over known hours only, so a missing hour adds nothing rather
     than being guessed; when a late packet fills it, every later sum moves and
-    is re-sent (import_statistics overwrites by start).
+    is re-sent (import_statistics overwrites by start). It starts at `base`, the
+    sum already imported before hour `first`; hours before `first` are not sent,
+    since their sums were fixed by an earlier run.
     """
-    rows, total = [], 0.0
+    rows, total = [], base
     for start in sorted(hours):
+        if first is not None and start < first:
+            continue
         total = round(total + hours[start], 2)
         if already.get(start) != total:
             iso = datetime.datetime.fromtimestamp(start, datetime.timezone.utc).isoformat()
@@ -244,10 +280,15 @@ def main():
 
     sent = {}
     last_register = None
+    anchor = None  # (first hour sent, sum imported before it), set once
 
     def flush():
-        nonlocal last_register
-        rows = statistic_rows(meter.hours, sent)
+        nonlocal last_register, anchor
+        if anchor is None and meter.hours:
+            first = min(meter.hours)
+            anchor = (first, ha.sum_before(first) if ha else 0.0)
+            print(f"continuing from sum {anchor[1]} kWh before {datetime.datetime.fromtimestamp(first, datetime.timezone.utc).isoformat()}", flush=True)
+        rows = statistic_rows(meter.hours, sent, *anchor) if anchor else []
         if rows:
             if ha:
                 ha.import_stats(rows)

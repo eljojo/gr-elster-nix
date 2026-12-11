@@ -233,6 +233,17 @@
               description = "RTL-SDR serial number to use (set with rtl_eeprom -s). Empty = use first available.";
             };
 
+            keepDays = lib.mkOption {
+              type = lib.types.nullOr lib.types.ints.positive;
+              default = 40;
+              description = ''
+                Delete captures not written to in this many days, once a day; the
+                newest is always kept. Null keeps them all. The feed continues its
+                sums from what Home Assistant already holds, so pruning loses no
+                imported history. Continuous capture writes about 2 MB a day.
+              '';
+            };
+
             feed = {
               enable = lib.mkEnableOption "feeding one meter's readings into Home Assistant";
 
@@ -350,9 +361,39 @@
               };
             };
 
+            systemd.services.elster-prune = lib.mkIf (cfg.keepDays != null) {
+              description = "Delete Elster captures older than ${toString cfg.keepDays} days";
+              path = [ pkgs.coreutils pkgs.findutils ];
+              script = ''
+                cd ${lib.escapeShellArg cfg.dataDir}
+                # The newest capture is the one elster-rx appends to and the feed
+                # follows; it stays even if the receiver has been off a long time.
+                newest=$(ls -1 elster-*.pcap 2>/dev/null | sort -V | tail -n 1)
+                find . -maxdepth 1 -name 'elster-*.pcap' ! -name "$newest" \
+                  -mtime +${toString cfg.keepDays} -print -delete
+              '';
+              serviceConfig = {
+                Type = "oneshot";
+                User = cfg.user;
+                Group = cfg.group;
+                NoNewPrivileges = true;
+                ProtectSystem = "strict";
+                ProtectHome = true;
+                ReadWritePaths = [ cfg.dataDir ];
+                PrivateTmp = true;
+              };
+            };
+            systemd.timers.elster-prune = lib.mkIf (cfg.keepDays != null) {
+              wantedBy = [ "timers.target" ];
+              timerConfig = {
+                OnCalendar = "daily";
+                Persistent = true;
+              };
+            };
+
             # Follows the pcaps elster-rx writes; on start it replays all of
-            # them, so the meter's history is imported again (imports overwrite
-            # by hour, so that is harmless).
+            # them still on disk (imports overwrite by hour, so that is
+            # harmless) and continues the running sum from Home Assistant.
             systemd.services.elster-feed = lib.mkIf cfg.feed.enable {
               description = "Feed Elster meter ${toString cfg.feed.meter} into Home Assistant";
               after = [ "elster.service" "network-online.target" ];
