@@ -368,7 +368,9 @@
                 cd ${lib.escapeShellArg cfg.dataDir}
                 # The newest capture is the one elster-rx appends to and the feed
                 # follows; it stays even if the receiver has been off a long time.
-                newest=$(ls -1 elster-*.pcap 2>/dev/null | sort -V | tail -n 1)
+                # Newest by write time, not number: elster-rx reuses the lowest
+                # free number once older ones are gone.
+                newest=$(ls -1t elster-*.pcap 2>/dev/null | head -n 1)
                 find . -maxdepth 1 -name 'elster-*.pcap' ! -name "$newest" \
                   -mtime +${toString cfg.keepDays} -print -delete
               '';

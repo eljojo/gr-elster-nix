@@ -120,8 +120,14 @@ class Pcap:
 
 
 def pcaps(data_dir):
+    """Captures oldest first, the one elster-rx is writing last.
+
+    Ordered by when they were last written, not by number: elster-rx takes the
+    lowest free number, so once old captures are pruned a new one is
+    elster-001 again, and by number it would sort before ones written days ago.
+    """
     files = glob.glob(os.path.join(data_dir, "elster-*.pcap"))
-    return sorted(files, key=lambda p: int(re.search(r"(\d+)\.pcap$", p).group(1)))
+    return sorted(files, key=lambda p: (os.path.getmtime(p), int(re.search(r"(\d+)\.pcap$", p).group(1))))
 
 
 class Mqtt:
