@@ -29,7 +29,10 @@ import time
 # not usage (the register delta disagrees by ~750 kWh over 70 days if they are
 # counted). 200 A x 240 V allows more than this, but this house peaks under 4.
 MAX_KWH_PER_HOUR = 20.0
-# Register sanity: it never goes down, and one update never jumps a week's use.
+# Register sanity: it never goes down, and one update never jumps more than a
+# week's use plus what MAX_KWH_PER_HOUR allows for the time since the last one.
+# A flat cap froze the register for good once the captures had a gap: months
+# without a reading put every later one past it.
 MAX_REGISTER_STEP_KWH = 500
 
 
@@ -75,10 +78,11 @@ class Meter:
             reading = bcd(pkt[25:28])
             if reading is None:
                 return False
-            if self.register is not None and not (
-                self.register <= reading <= self.register + MAX_REGISTER_STEP_KWH
-            ):
-                return False
+            if self.register is not None:
+                hours = max(0.0, (ts - self.register_at) / 3600)
+                ceiling = self.register + MAX_REGISTER_STEP_KWH + hours * MAX_KWH_PER_HOUR
+                if not self.register <= reading <= ceiling:
+                    return False
             self.register, self.register_at = reading, ts
             return True
         return False
