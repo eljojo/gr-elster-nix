@@ -171,16 +171,10 @@ class Mqtt:
 
 class HomeAssistant:
     def __init__(self, args, lan_dec):
-        import websocket
-
-        self.ws = websocket.create_connection(args.ha_url, timeout=30)
-        hello = json.loads(self.ws.recv())
-        if hello.get("type") != "auth_required":
-            raise RuntimeError(f"unexpected greeting: {hello}")
-        self.ws.send(json.dumps({"type": "auth", "access_token": read_secret(args.ha_token_file)}))
-        if json.loads(self.ws.recv()).get("type") != "auth_ok":
-            raise RuntimeError("Home Assistant rejected the token")
-        self.next_id = 1
+        self.url = args.ha_url
+        self.token_file = args.ha_token_file
+        self.ws = None
+        self._connect()
         self.metadata = {
             "has_sum": True,
             "mean_type": 0,  # StatisticMeanType.NONE
@@ -191,32 +185,64 @@ class HomeAssistant:
             "unit_of_measurement": "kWh",
         }
 
+    def _connect(self):
+        import websocket
+
+        if self.ws is not None:
+            try:
+                self.ws.close()
+            except Exception:
+                pass
+        self.ws = websocket.create_connection(self.url, timeout=30)
+        hello = json.loads(self.ws.recv())
+        if hello.get("type") != "auth_required":
+            raise RuntimeError(f"unexpected greeting: {hello}")
+        self.ws.send(json.dumps({"type": "auth", "access_token": read_secret(self.token_file)}))
+        if json.loads(self.ws.recv()).get("type") != "auth_ok":
+            raise RuntimeError("Home Assistant rejected the token")
+        self.next_id = 1
+
+    def _request(self, message):
+        """Send one command and return its reply, reconnecting once if the connection died.
+
+        Between receive windows the connection sits idle for hours and gets
+        dropped; the next send then failed with BrokenPipeError and took the
+        whole feed down (2026-12-11). Both commands used here are safe to send
+        twice: imports overwrite by hour, and the other only reads.
+        """
+        import websocket
+
+        for attempt in (1, 2):
+            self.next_id += 1
+            try:
+                self.ws.send(json.dumps({"id": self.next_id, **message}))
+                return json.loads(self.ws.recv())
+            except (OSError, websocket.WebSocketException):
+                if attempt == 2:
+                    raise
+                print("Home Assistant connection lost, reconnecting", flush=True)
+                self._connect()
+
     def import_stats(self, rows):
         for i in range(0, len(rows), 500):
-            self.next_id += 1
-            self.ws.send(json.dumps({
-                "id": self.next_id,
+            reply = self._request({
                 "type": "recorder/import_statistics",
                 "metadata": self.metadata,
                 "stats": rows[i:i + 500],
-            }))
-            reply = json.loads(self.ws.recv())
+            })
             if not reply.get("success"):
                 raise RuntimeError(f"import_statistics failed: {reply}")
 
     def _sums(self, start, end, period):
-        self.next_id += 1
         iso = lambda t: datetime.datetime.fromtimestamp(t, datetime.timezone.utc).isoformat()
-        self.ws.send(json.dumps({
-            "id": self.next_id,
+        reply = self._request({
             "type": "recorder/statistics_during_period",
             "start_time": iso(start),
             "end_time": iso(end),
             "statistic_ids": [self.metadata["statistic_id"]],
             "period": period,
             "types": ["sum"],
-        }))
-        reply = json.loads(self.ws.recv())
+        })
         if not reply.get("success"):
             raise RuntimeError(f"statistics_during_period failed: {reply}")
         return reply["result"].get(self.metadata["statistic_id"], [])
